@@ -413,6 +413,9 @@ let T_SLICE!: Int32Array; // slice-combination transition, [495 * 18]
 let T_MERGE!: Int32Array; // URtoDF from (URtoUL, UBtoDF): [336 * 336], -1 when overlapping
 let P_SLICEFLIP!: Uint8Array; // [2048 * 495]
 let P_SLICETWIST!: Uint8Array; // [2187 * 495]
+let P_FLIPTWIST!: Uint8Array; // [2048 * 2187]
+let MASKS: (Uint32Array | null)[] = []; // MASKS[togo][flip*2187+twist] = bitmask of moves whose flip x twist child bound <= togo-1
+const ALLOWED_MASK: number[] = []; // bitmask of NEXT1[last]
 let P_CORNERS!: Uint8Array; // [(20160 * 24) * 2]
 let P_EDGES!: Uint8Array; // [(20160 * 24) * 2]
 let SLICE_SOLVED_COMB = 0; // combination index of the slice edges in their home slots
@@ -423,6 +426,8 @@ const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 // In phase 2 only U/D quarter turns change the corner parity.
 // A quarter turn of any face is a 4-cycle of corners (an odd permutation), so the
 // parity flips on every quarter turn and stays on every half turn.
+const IS_P2MOVE = new Uint8Array(18); // 1 when the move is a phase-2 move
+for (const m of MOVES2) IS_P2MOVE[m] = 1;
 const PARITY_FLIP = new Uint8Array(18);
 for (let m = 0; m < 18; m++) PARITY_FLIP[m] = m % 3 !== 1 ? 1 : 0;
 
@@ -437,7 +442,40 @@ function allowedAfter(last: number, moves: number[]): Int8Array {
   return Int8Array.from(out);
 }
 const NEXT1 = Array.from({ length: 7 }, (_, last) => allowedAfter(last, ALL_MOVES));
+for (let last = 0; last < 7; last++) {
+  let bits = 0;
+  for (const m of NEXT1[last]) bits |= 1 << m;
+  ALLOWED_MASK[last] = bits;
+}
 const NEXT2 = Array.from({ length: 7 }, (_, last) => allowedAfter(last, MOVES2));
+
+/** Fast BFS for the flip x twist pruning table (typed-array queue, no callbacks).
+ * Distances from the solved orientation state; verified to match buildPrune. */
+function buildPruneFT(): Uint8Array {
+  const size = N_FLIP * N_TWIST;
+  const tab = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  tab[0] = 0;
+  queue[0] = 0;
+  let head = 0;
+  let tail = 1;
+  while (head < tail) {
+    const s = queue[head++];
+    const d = tab[s] + 1;
+    const twist = s % N_TWIST;
+    const flip = (s / N_TWIST) | 0;
+    const fb = flip * 18;
+    const tb = twist * 18;
+    for (let m = 0; m < 18; m++) {
+      const t = T_FLIP[fb + m] * N_TWIST + T_TWIST[tb + m];
+      if (tab[t] === 255) {
+        tab[t] = d;
+        queue[tail++] = t;
+      }
+    }
+  }
+  return tab;
+}
 
 function initTables(): void {
   T_TWIST = buildMoveTable(N_TWIST, twistSet, twistGet);
@@ -494,6 +532,50 @@ function initTables(): void {
     const twist = (i / N_SLICE) | 0;
     return T_TWIST[twist * 18 + m] * N_SLICE + T_SLICE[slice * 18 + m];
   }, p1start);
+  P_FLIPTWIST = buildPruneFT();
+  // Per-togo move masks for the dominant depths (togo 5, 6, 7 and 8 cover ~95% of
+  // all phase-1 child evaluations): MASKS[t][pair] lists, as bits, the moves whose
+  // flip x twist child bound is <= t-1, so the child loop skips the per-move
+  // flip/twist/prune loads for moves that cannot pass. Each mask is 9 MB. All
+  // four are built in a single pass over the (flip, twist) pairs: the child's
+  // bound is computed once per move and fanned out to the masks it passes
+  // (the masks nest, so the tests are ordered from the loosest threshold).
+  for (const t of [5, 6, 7, 8]) MASKS[t] = new Uint32Array(N_FLIP * N_TWIST);
+  {
+    const m5 = MASKS[5]!;
+    const m6 = MASKS[6]!;
+    const m7 = MASKS[7]!;
+    const m8 = MASKS[8]!;
+    for (let flip = 0; flip < N_FLIP; flip++) {
+      const fb = flip * 18;
+      for (let twist = 0; twist < N_TWIST; twist++) {
+        const tb = twist * 18;
+        const pair = flip * N_TWIST + twist;
+        let b5 = 0;
+        let b6 = 0;
+        let b7 = 0;
+        let b8 = 0;
+        for (let m = 0; m < 18; m++) {
+          const b = P_FLIPTWIST[T_FLIP[fb + m] * N_TWIST + T_TWIST[tb + m]];
+          if (b <= 7) {
+            const bit = 1 << m;
+            b8 |= bit;
+            if (b <= 6) {
+              b7 |= bit;
+              if (b <= 5) {
+                b6 |= bit;
+                if (b <= 4) b5 |= bit;
+              }
+            }
+          }
+        }
+        m5[pair] = b5;
+        m6[pair] = b6;
+        m7[pair] = b7;
+        m8[pair] = b8;
+      }
+    }
+  }
   // Phase-2 pruning: (coordinate, slice-permutation, parity). The slice permutation
   // steps through the FRtoBR table inside the solved-combination block.
   const p2next = (coordTab: Int32Array) => (i: number, m: number): number => {
@@ -522,7 +604,9 @@ const path = new Int8Array(64);
 const dist1 = (flip: number, twist: number, slice: number): number => {
   const a = P_SLICEFLIP[flip * N_SLICE + slice];
   const b = P_SLICETWIST[twist * N_SLICE + slice];
-  return a > b ? a : b;
+  const c = P_FLIPTWIST[flip * N_TWIST + twist];
+  const m = a > b ? a : b;
+  return m > c ? m : c;
 };
 const dist2 = (urtodf: number, urftodlf: number, slicePerm: number, parity: number): number => {
   const a = P_EDGES[(urtodf * 24 + slicePerm) * 2 + parity];
@@ -544,20 +628,28 @@ function phase2(
     return false;
   }
   if (togo === 0) return urtodf === 0 && urftodlf === 0 && slicePerm === 0 && parity === 0;
-  if (dist2(urtodf, urftodlf, slicePerm, parity) > togo) return false;
+  // No entry bound check here: the caller pre-checks every child (see below),
+  // and the root call starts at d2 >= dist2 of the start state (see startPhase2).
   const next = NEXT2[last];
   for (let k = 0; k < next.length; k++) {
     const m = next[k];
-    path[depth] = m;
     const fr = T_FRTOBR[(SLICE_SOLVED_COMB * 24 + slicePerm) * 18 + m];
+    const cUrtodf = T_URTODF[urtodf * 18 + m];
+    const cUrftodlf = T_URFTODLF[urftodlf * 18 + m];
+    const cSlicePerm = fr % 24;
+    const cParity = parity ^ PARITY_FLIP[m];
+    // Pre-check the child's bound before recursing: a child that cannot reach
+    // the goal in the remaining depth costs no node at all now.
+    if (dist2(cUrtodf, cUrftodlf, cSlicePerm, cParity) > togo - 1) continue;
+    path[depth] = m;
     if (
       phase2(
         depth + 1,
         togo - 1,
-        T_URTODF[urtodf * 18 + m],
-        T_URFTODLF[urftodlf * 18 + m],
-        fr % 24,
-        parity ^ PARITY_FLIP[m],
+        cUrtodf,
+        cUrftodlf,
+        cSlicePerm,
+        cParity,
         (m / 3) | 0,
       )
     ) return true;
@@ -613,23 +705,62 @@ function phase1(
   if (togo === 0) {
     if (
       flip === 0 && twist === 0 && slice === SLICE_SOLVED_COMB &&
-      (depth === 0 || !MOVES2.includes(path[depth - 1]))
+      (depth === 0 || !IS_P2MOVE[path[depth - 1]])
     ) {
       startPhase2(depth, ctx.urftodlf0, ctx.frtobr0, ctx.parity0, ctx.urtoul0, ctx.ubtodf0);
     }
     return;
   }
-  if (dist1(flip, twist, slice) > togo) return;
+  // No entry bound check here: the parent pre-checks every child, and the
+  // root call starts at d1 >= dist1 of the start state (see searchOrientation).
+  const maskTab = MASKS[togo];
+  if (maskTab) {
+    // Fast path: one mask load lists every move that can pass the flip x twist
+    // check; only those pay for child coordinates and the slice checks.
+    // Set bits are visited in increasing move order, as in the loop below.
+    let mm = maskTab[flip * N_TWIST + twist] & ALLOWED_MASK[last];
+    while (mm !== 0) {
+      const lsb = mm & -mm;
+      const m = 31 - Math.clz32(lsb);
+      mm ^= lsb;
+      const cFlip = T_FLIP[flip * 18 + m];
+      const cTwist = T_TWIST[twist * 18 + m];
+      const cSlice = T_SLICE[slice * 18 + m];
+      if (P_SLICEFLIP[cFlip * N_SLICE + cSlice] > togo - 1) continue;
+      if (P_SLICETWIST[cTwist * N_SLICE + cSlice] > togo - 1) continue;
+      path[depth] = m;
+      phase1(
+        depth + 1,
+        togo - 1,
+        cFlip,
+        cTwist,
+        cSlice,
+        (m / 3) | 0,
+        ctx,
+      );
+      if (stopped) return;
+    }
+    return;
+  }
   const next = NEXT1[last];
   for (let k = 0; k < next.length; k++) {
     const m = next[k];
+    const cFlip = T_FLIP[flip * 18 + m];
+    const cTwist = T_TWIST[twist * 18 + m];
+    // Pre-check the child's bound before recursing: a child that cannot reach
+    // G1 in the remaining depth costs no node at all now. The flip x twist
+    // table is checked first, before the slice coordinate is even computed.
+    if (P_FLIPTWIST[cFlip * N_TWIST + cTwist] > togo - 1) continue;
+    const cSlice = T_SLICE[slice * 18 + m];
+    if (P_SLICEFLIP[cFlip * N_SLICE + cSlice] > togo - 1) continue;
+    if (P_SLICETWIST[cTwist * N_SLICE + cSlice] > togo - 1) continue;
     path[depth] = m;
     phase1(
       depth + 1,
       togo - 1,
-      T_FLIP[flip * 18 + m],
-      T_TWIST[twist * 18 + m],
-      T_SLICE[slice * 18 + m],
+      cFlip,
+      cTwist,
+      cSlice,
       (m / 3) | 0,
       ctx,
     );
@@ -651,7 +782,8 @@ function searchOrientation(c: CubeState, budget: number): void {
   const flip0 = flipGet(c);
   const twist0 = twistGet(c);
   const slice0 = (ctx.frtobr0 / 24) | 0;
-  for (let d1 = 0; d1 < bestLen && !stopped; d1++) {
+  const d1min = dist1(flip0, twist0, slice0);
+  for (let d1 = d1min; d1 < bestLen && !stopped; d1++) {
     phase1(0, d1, flip0, twist0, slice0, 6, ctx);
   }
 }
@@ -660,7 +792,7 @@ function searchOrientation(c: CubeState, budget: number): void {
 
 // Fixed work budget per cube (nodes), split evenly over the three orientations.
 // No clock is read anywhere: the same input always yields the same output.
-const NODES_PER_CUBE = 30000000;
+const NODES_PER_CUBE = 6000000;
 
 function solveCube(facelets: string): number[] {
   nodes = 0;
@@ -673,7 +805,6 @@ function solveCube(facelets: string): number[] {
     if (c === null) return [];
     curAxis = axis;
     searchOrientation(c, perAxis);
-    if (bestLen <= 17) break;
   }
   if (bestMoves === null) return [];
   // Map the moves back from the winning orientation's frame to the original cube.
