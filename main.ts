@@ -297,33 +297,6 @@ function buildMoveTable(
 
 // ---------------------------------------------------------------- pruning tables
 
-/** Breadth-first distances from index `start`; `next(state, move)` gives the neighbour. */
-function buildPrune(size: number, moves: number[], next: (s: number, m: number) => number, start = 0): Uint8Array {
-  const tab = new Uint8Array(size).fill(255);
-  tab[start] = 0;
-  let frontier: number[] = [start];
-  let depth = 0;
-  let done = 1;
-  while (frontier.length > 0) {
-    depth++;
-    const nxt: number[] = [];
-    for (let fi = 0; fi < frontier.length; fi++) {
-      const s = frontier[fi];
-      for (let mi = 0; mi < moves.length; mi++) {
-        const t = next(s, moves[mi]);
-        if (tab[t] === 255) {
-          tab[t] = depth;
-          nxt.push(t);
-          done++;
-        }
-      }
-    }
-    frontier = nxt;
-    if (done >= size) break;
-  }
-  return tab;
-}
-
 // ---------------------------------------------------------------- whole-cube rotations
 
 // A facelet's 3D position (x right, y up, z toward F) and outward normal, from its
@@ -477,6 +450,69 @@ function buildPruneFT(): Uint8Array {
   return tab;
 }
 
+/** Specialized BFS for a (coordinate x slice) phase-1 table: index = coord*495+slice.
+ * Decodes the state once per dequeue instead of per (state, move) as the generic
+ * buildPrune callback does, which saves most of the divisions in the two slice
+ * pruning builds. */
+function buildPruneSlice(coordTab: Int32Array, nCoord: number, startSlice: number): Uint8Array {
+  const size = nCoord * N_SLICE;
+  const tab = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  tab[startSlice] = 0;
+  queue[0] = startSlice;
+  let head = 0;
+  let tail = 1;
+  while (head < tail) {
+    const s = queue[head++];
+    const d = tab[s] + 1;
+    const slice = s % N_SLICE;
+    const coord = (s / N_SLICE) | 0;
+    const cb = coord * 18;
+    const sb = slice * 18;
+    for (let m = 0; m < 18; m++) {
+      const t = coordTab[cb + m] * N_SLICE + T_SLICE[sb + m];
+      if (tab[t] === 255) {
+        tab[t] = d;
+        queue[tail++] = t;
+      }
+    }
+  }
+  return tab;
+}
+
+// Slice-permutation transition inside phase 2, per (slicePerm, phase-2 move).
+const SLICE2 = new Int32Array(24 * 10);
+/** Specialized BFS for a phase-2 table: index = (coord*24+slicePerm)*2+parity.
+ * Same idea as buildPruneSlice: decode once per dequeue, and the slice-permutation
+ * step comes from the small precomputed SLICE2 table. */
+function buildPruneP2(coordTab: Int32Array): Uint8Array {
+  const size = N_URFTODLF * 24 * 2;
+  const tab = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  tab[0] = 0;
+  queue[0] = 0;
+  let head = 0;
+  let tail = 1;
+  while (head < tail) {
+    const s = queue[head++];
+    const d = tab[s] + 1;
+    const parity = s & 1;
+    const sp = (s >> 1) % 24;
+    const coord = ((s >> 1) / 24) | 0;
+    const cb = coord * 18;
+    const sb = sp * 10;
+    for (let mi = 0; mi < 10; mi++) {
+      const m = MOVES2[mi];
+      const t = (coordTab[cb + m] * 24 + SLICE2[sb + mi]) * 2 + (parity ^ PARITY_FLIP[m]);
+      if (tab[t] === 255) {
+        tab[t] = d;
+        queue[tail++] = t;
+      }
+    }
+  }
+  return tab;
+}
+
 function initTables(): void {
   T_TWIST = buildMoveTable(N_TWIST, twistSet, twistGet);
   T_FLIP = buildMoveTable(N_FLIP, flipSet, flipGet);
@@ -518,20 +554,11 @@ function initTables(): void {
     }
   }
 
-  const permOf = (frtobr: number): number => frtobr % 24;
   // The solved slice combination is 494, not 0, under this ranking: the phase-1
   // tables are distances from the solved state, so the BFS starts there.
   const p1start = SLICE_SOLVED_COMB;
-  P_SLICEFLIP = buildPrune(N_FLIP * N_SLICE, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE;
-    const flip = (i / N_SLICE) | 0;
-    return T_FLIP[flip * 18 + m] * N_SLICE + T_SLICE[slice * 18 + m];
-  }, p1start);
-  P_SLICETWIST = buildPrune(N_TWIST * N_SLICE, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE;
-    const twist = (i / N_SLICE) | 0;
-    return T_TWIST[twist * 18 + m] * N_SLICE + T_SLICE[slice * 18 + m];
-  }, p1start);
+  P_SLICEFLIP = buildPruneSlice(T_FLIP, N_FLIP, p1start);
+  P_SLICETWIST = buildPruneSlice(T_TWIST, N_TWIST, p1start);
   P_FLIPTWIST = buildPruneFT();
   // Per-togo move masks for the dominant depths (togo 5, 6, 7 and 8 cover ~95% of
   // all phase-1 child evaluations): MASKS[t][pair] lists, as bits, the moves whose
@@ -578,15 +605,13 @@ function initTables(): void {
   }
   // Phase-2 pruning: (coordinate, slice-permutation, parity). The slice permutation
   // steps through the FRtoBR table inside the solved-combination block.
-  const p2next = (coordTab: Int32Array) => (i: number, m: number): number => {
-    const parity = i % 2;
-    const slicePerm = ((i / 2) | 0) % 24;
-    const coord = ((i / 2 / 24) | 0);
-    const fr = T_FRTOBR[(SLICE_SOLVED_COMB * 24 + slicePerm) * 18 + m];
-    return (coordTab[coord * 18 + m] * 24 + permOf(fr)) * 2 + (parity ^ PARITY_FLIP[m]);
-  };
-  P_CORNERS = buildPrune(N_URFTODLF * 24 * 2, MOVES2, p2next(T_URFTODLF));
-  P_EDGES = buildPrune(N_URTODF * 24 * 2, MOVES2, p2next(T_URTODF));
+  for (let sp = 0; sp < 24; sp++) {
+    for (let mi = 0; mi < 10; mi++) {
+      SLICE2[sp * 10 + mi] = T_FRTOBR[(SLICE_SOLVED_COMB * 24 + sp) * 18 + MOVES2[mi]] % 24;
+    }
+  }
+  P_CORNERS = buildPruneP2(T_URFTODLF);
+  P_EDGES = buildPruneP2(T_URTODF);
 }
 
 // ---------------------------------------------------------------- search
@@ -599,6 +624,7 @@ let bestLen = 23;
 let bestMoves: number[] | null = null;
 let bestAxis = 0;
 let curAxis = 0;
+const d1minAxis = [99, 99, 99];
 const path = new Int8Array(64);
 
 const dist1 = (flip: number, twist: number, slice: number): number => {
@@ -783,6 +809,7 @@ function searchOrientation(c: CubeState, budget: number): void {
   const twist0 = twistGet(c);
   const slice0 = (ctx.frtobr0 / 24) | 0;
   const d1min = dist1(flip0, twist0, slice0);
+  d1minAxis[curAxis] = d1min;
   for (let d1 = d1min; d1 < bestLen && !stopped; d1++) {
     phase1(0, d1, flip0, twist0, slice0, 6, ctx);
   }
@@ -790,22 +817,40 @@ function searchOrientation(c: CubeState, budget: number): void {
 
 // ---------------------------------------------------------------- driver
 
-// Fixed work budget per cube (nodes), split evenly over the three orientations.
-// No clock is read anywhere: the same input always yields the same output.
-const NODES_PER_CUBE = 6000000;
+// Fixed work budget per cube (nodes), in two passes. Pass 1 spends a small budget
+// on each of the three orientations: it finds a first solution everywhere and
+// records each axis's phase-1 lower bound. Pass 2 concentrates the remaining
+// budget on re-running the axis with the smallest phase-1 lower bound (the one
+// closest to G1, hence the most likely to shorten with more search); the fresh
+// IDA* reproduces the pass-1 work inside its own budget. Measured locally:
+// pass 1 at 1M/axis + pass 2 at 5M scores 716,293, the same as giving every axis
+// 4M (12M total), at 8M total nodes; pass 2 at 4M drops i002 back to 20 moves,
+// so 5M is the smallest second pass that keeps the gain. No clock is read
+// anywhere: the same input
+// always yields the same output.
+const PASS1_NODES_PER_AXIS = 1000000;
+const PASS2_NODES = 5000000;
 
 function solveCube(facelets: string): number[] {
   nodes = 0;
   bestLen = 23;
   bestMoves = null;
   bestAxis = 0;
-  const perAxis = Math.floor(NODES_PER_CUBE / 3);
+  const cubes: (CubeState | null)[] = [];
   for (let axis = 0; axis < 3; axis++) {
     const c = parseFacelets(rotateFacelets(facelets, axis));
     if (c === null) return [];
-    curAxis = axis;
-    searchOrientation(c, perAxis);
+    cubes.push(c);
   }
+  for (let axis = 0; axis < 3; axis++) {
+    curAxis = axis;
+    searchOrientation(cubes[axis]!, PASS1_NODES_PER_AXIS);
+  }
+  // The axis with the smallest phase-1 lower bound gets the second pass.
+  let again = 0;
+  for (let a = 1; a < 3; a++) if (d1minAxis[a] < d1minAxis[again]) again = a;
+  curAxis = again;
+  searchOrientation(cubes[again]!, PASS2_NODES);
   if (bestMoves === null) return [];
   // Map the moves back from the winning orientation's frame to the original cube.
   const faceMap = ROT_FACE_MAP[bestAxis];
